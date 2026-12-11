@@ -403,7 +403,7 @@ def run_pipeline(cfg: Config):
     os.makedirs(cfg.output_dir, exist_ok=True)
 
     print("[1/6] Loading image stack...")
-    cube, time_days = load_image_stack(cfg.image_dir)
+    cube, time_days = load_image_stack(cfg)
     print(f"      -> {cube.shape[0]} frames, {cube.shape[1]}x{cube.shape[2]} px")
 
     print("[2/6] Detecting stars in reference frame...")
@@ -490,11 +490,4 @@ def save_results(candidates, time_days, norm_fluxes, cfg: Config):
 # --------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    cfg = Config()
-
-    # If no real Roman FITS data present, generate a synthetic demo stack
-    if not os.path.isdir(cfg.image_dir) or not glob.glob(os.path.join(cfg.image_dir, "*.fits")):
-        print("No FITS images found — generating synthetic Roman-style demo data...\n")
-        make_synthetic_fits_stack(cfg)
-
-    run_pipeline(cfg)
+    run_pipeline(Config())
