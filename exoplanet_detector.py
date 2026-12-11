@@ -99,40 +99,47 @@ def _open_asdf_image(path):
 # --------------------------------------------------------------------------
 
 def load_image_stack(cfg: Config) -> Tuple[np.ndarray, np.ndarray]:
-    """Download real Roman WFI L2 images from MAST -> (T,H,W) cube + times (days)."""
     os.makedirs(cfg.cache_dir, exist_ok=True)
-    missions, results = query_roman_l2(cfg)
+    missions = MastMissions(mission="roman_wfi")
+    results = missions.query_criteria(program=cfg.program, limit=2000)
+    print(f"{len(results)} datasets returned for program {cfg.program}")
 
-    fname_col = "fileSetName" if "fileSetName" in results.colnames else results.colnames[0]
-    names = [str(n) for n in results[fname_col]]
-    names = [n for n in names if n.endswith("_cal.asdf")] or names
-    if cfg.detector:
-        names = [n for n in names if cfg.detector.lower() in n.lower()]
-    names = names[:cfg.max_files]
-    if not names:
-        raise RuntimeError("No matching Roman L2 files. Check program ID / column names printed above.")
+    cal_files, seen_types = [], {}
+    for row in results[:300]:
+        prods = missions.get_product_list(results[results["fileSetName"] == row["fileSetName"]])
+        col = next((c for c in ("filename", "product_name", "productFilename") if c in prods.colnames), None)
+        if col is None:
+            raise RuntimeError(f"Unknown product columns: {prods.colnames}")
+        for p, name in zip(prods, map(str, prods[col])):
+            suffix = "_".join(os.path.basename(name).split("_")[-1:])
+            seen_types[suffix] = seen_types.get(suffix, 0) + 1
+            if name.endswith("_cal.asdf"):
+                cal_files.append(p)
+        if len(cal_files) >= cfg.max_files:
+            break
+
+    print("File types seen:", seen_types)
+    if not cal_files:
+        raise RuntimeError(
+            "No L2 '_cal.asdf' exposures found. This program only has coadd mosaics, "
+            "which have no time axis, so a transit search is impossible on them."
+        )
+
+    from astropy.table import vstack
+    sel = vstack(cal_files[:cfg.max_files])
+    missions.download_products(sel, download_dir=cfg.cache_dir, flat=True)
 
     frames, times = [], []
-    for n in names:
-        local = os.path.join(cfg.cache_dir, os.path.basename(n))
-        if not os.path.exists(local):
-            missions.download_products(missions.get_product_list(results[results[fname_col] == n]),
-                                       download_dir=cfg.cache_dir, flat=True)
-        img, t = _open_asdf_image(local)
+    col = "filename" if "filename" in sel.colnames else "product_name"
+    for name in map(str, sel[col]):
+        img, t = _open_asdf_image(os.path.join(cfg.cache_dir, os.path.basename(name)))
         frames.append(img); times.append(t)
 
-    shapes = {f.shape for f in frames}
-    if len(shapes) > 1:
-        common = max(shapes, key=lambda s: sum(f.shape == s for f in frames))
-        keep = [i for i, f in enumerate(frames) if f.shape == common]
-        frames = [frames[i] for i in keep]; times = [times[i] for i in keep]
-
     order = np.argsort(times)
-    cube = np.stack([frames[i] for i in order]).astype(np.float64)
-    times = np.array(times)[order]
+    cube = np.stack([frames[i] for i in order])
     cube = np.nan_to_num(cube, nan=np.nanmedian(cube))
-    return cube, times - times.min()
-
+    t = np.array(times)[order]
+    return cube, t - t.min()
 
 def detect_stars(reference_frame: np.ndarray, fwhm: float, threshold_sigma: float):
     """Run DAOStarFinder on a median reference frame to get star centroids."""
