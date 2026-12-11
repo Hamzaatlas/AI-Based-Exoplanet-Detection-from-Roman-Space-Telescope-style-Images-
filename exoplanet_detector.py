@@ -41,6 +41,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+import asdf
+from astroquery.mast import MastMissions
+
 
 # --------------------------------------------------------------------------
 # 1. CONFIG
@@ -48,53 +51,87 @@ import matplotlib.pyplot as plt
 
 @dataclass
 class Config:
-    image_dir: str = "./roman_images"          # directory of FITS frames (one per timestamp)
+    # --- data source ---
+    program: int = 1059              # commissioning program (1059/1060/1061 made the First Images)
+    max_files: int = 200
+    cache_dir: str = "./roman_cache"
+    detector: Optional[str] = None   # e.g. "WFI01"; keep one detector so the stars stay on the same pixels
+    # --- rest unchanged ---
     output_dir: str = "./results"
-    aperture_radius: float = 5.0                # pixels
+    aperture_radius: float = 5.0
     annulus_r_in: float = 8.0
     annulus_r_out: float = 12.0
     detection_fwhm: float = 3.0
     detection_threshold_sigma: float = 5.0
-    cadence_minutes: float = 15.0               # Roman WFI typical cadence for microlensing/transit surveys
-    cnn_window: int = 201                       # odd, points per CNN input (folded/local view)
+    cnn_window: int = 201
     min_period_days: float = 0.5
     max_period_days: float = 20.0
     bls_n_periods: int = 5000
     snr_threshold: float = 7.0
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
 
+def query_roman_l2(cfg: Config):
+    """Search MAST for calibrated (L2) Roman WFI rate images from a program."""
+    missions = MastMissions(mission="roman_wfi")
+    results = missions.query_criteria(program=cfg.program, select_cols=[],
+                                      limit=cfg.max_files * 5)
+    print("Available columns:", results.colnames)   # inspect real schema once
+    return missions, results
+
+def _open_asdf_image(path):
+    """Return (2D image in e-/s, MJD time) from one Roman L2 ASDF file."""
+    try:
+        import roman_datamodels as rdm
+        with rdm.open(path) as dm:
+            img = np.array(dm.data, dtype=np.float64)
+            t = dm.meta.exposure.mid_time.mjd      # astropy Time
+    except Exception:
+        with asdf.open(path) as af:
+            r = af["roman"]
+            img = np.array(r["data"], dtype=np.float64)
+            t = r["meta"]["exposure"]["mid_time"].mjd
+    return img, float(t)
+
+
 
 # --------------------------------------------------------------------------
 # 2. IMAGE LOADING + STAR DETECTION
 # --------------------------------------------------------------------------
 
-def load_image_stack(image_dir: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Load a time series of FITS frames into a (T, H, W) cube + timestamps (days)."""
-    files = sorted(glob.glob(os.path.join(image_dir, "*.fits")))
-    if not files:
-        raise FileNotFoundError(f"No FITS files found in {image_dir}")
+def load_image_stack(cfg: Config) -> Tuple[np.ndarray, np.ndarray]:
+    """Download real Roman WFI L2 images from MAST -> (T,H,W) cube + times (days)."""
+    os.makedirs(cfg.cache_dir, exist_ok=True)
+    missions, results = query_roman_l2(cfg)
+
+    fname_col = "fileSetName" if "fileSetName" in results.colnames else results.colnames[0]
+    names = [str(n) for n in results[fname_col]]
+    names = [n for n in names if n.endswith("_cal.asdf")] or names
+    if cfg.detector:
+        names = [n for n in names if cfg.detector.lower() in n.lower()]
+    names = names[:cfg.max_files]
+    if not names:
+        raise RuntimeError("No matching Roman L2 files. Check program ID / column names printed above.")
 
     frames, times = [], []
-    for f in files:
-        with fits.open(f) as hdul:
-            data = hdul[0].data.astype(np.float64)
-            hdr = hdul[0].header
-            # Roman headers typically carry MJD-OBS; fall back to filename index
-            t = hdr.get("MJD-OBS", None)
-            if t is None:
-                t = len(times)  # fallback: sequential index
-            frames.append(data)
-            times.append(t)
+    for n in names:
+        local = os.path.join(cfg.cache_dir, os.path.basename(n))
+        if not os.path.exists(local):
+            missions.download_products(missions.get_product_list(results[results[fname_col] == n]),
+                                       download_dir=cfg.cache_dir, flat=True)
+        img, t = _open_asdf_image(local)
+        frames.append(img); times.append(t)
 
-    cube = np.stack(frames, axis=0)
-    times = np.array(times, dtype=np.float64)
-    if times.max() == times.min():
-        # synthetic fallback cadence if no real timestamps present
-        cfg_cadence_days = 15.0 / (24 * 60)
-        times = np.arange(len(files)) * cfg_cadence_days
-    else:
-        times = times - times.min()
-    return cube, times
+    shapes = {f.shape for f in frames}
+    if len(shapes) > 1:
+        common = max(shapes, key=lambda s: sum(f.shape == s for f in frames))
+        keep = [i for i, f in enumerate(frames) if f.shape == common]
+        frames = [frames[i] for i in keep]; times = [times[i] for i in keep]
+
+    order = np.argsort(times)
+    cube = np.stack([frames[i] for i in order]).astype(np.float64)
+    times = np.array(times)[order]
+    cube = np.nan_to_num(cube, nan=np.nanmedian(cube))
+    return cube, times - times.min()
 
 
 def detect_stars(reference_frame: np.ndarray, fwhm: float, threshold_sigma: float):
