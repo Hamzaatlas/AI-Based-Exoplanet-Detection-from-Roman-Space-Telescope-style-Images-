@@ -15,7 +15,7 @@ Instrument. This script works on real or simulated FITS stacks.
 Dependencies:
     pip install numpy scipy astropy photutils torch scikit-learn matplotlib --break-system-packages
 
-Author: Generated for exoplanet transit detection research/education
+Author: MOHAMED HAMZA JMAL
 """
 
 import os
